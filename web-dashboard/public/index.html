@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Live Multiplier Display</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="toolbar">
+    <div class="status-group">
+      <span id="liveDot" class="status-dot"></span>
+      <span id="statusText">Connecting...</span>
+      <span id="countBadge" class="count-badge">Showing: 0</span>
+    </div>
+
+    <div class="filter-group">
+      <label for="limitInput">Visible Records:</label>
+      <select id="presetSelect" aria-label="Quick limit presets">
+        <option value="50">50</option>
+        <option value="100">100</option>
+        <option value="250">250</option>
+        <option value="500" selected>500 (Default)</option>
+        <option value="1000">1000</option>
+        <option value="2000">2000</option>
+      </select>
+      <input
+        type="number"
+        id="limitInput"
+        min="1"
+        max="10000"
+        value="500"
+        placeholder="Custom limit"
+      />
+      <button id="applyFilterBtn" type="button">Apply</button>
+    </div>
+  </header>
+
+  <main class="multiplier-board" aria-label="Multiplier values">
+    <div id="values" class="values"></div>
+  </main>
+
+  <script>
+    const container = document.getElementById("values");
+    const limitInput = document.getElementById("limitInput");
+    const presetSelect = document.getElementById("presetSelect");
+    const applyFilterBtn = document.getElementById("applyFilterBtn");
+    const countBadge = document.getElementById("countBadge");
+    const liveDot = document.getElementById("liveDot");
+    const statusText = document.getElementById("statusText");
+
+    let currentLimit = 500;
+
+    function createMultiplierElement(row, isNew = false) {
+      const numericVal = parseFloat(row.extracted_value);
+      const item = document.createElement("span");
+      item.className = "value";
+      if (isNew) item.classList.add("flash-new");
+
+      if (numericVal < 2) {
+        item.classList.add("low");
+      } else if (numericVal < 10) {
+        item.classList.add("medium");
+      } else {
+        item.classList.add("high");
+      }
+
+      item.textContent = isNaN(numericVal)
+        ? `${row.extracted_value}x`
+        : `${numericVal.toFixed(2)}x`;
+
+      item.title = `ID: ${row.id} | Time: ${new Date(row.captured_at).toLocaleString()}`;
+      return item;
+    }
+
+    function updateCountBadge() {
+      countBadge.textContent = `Showing: ${container.children.length}`;
+    }
+
+    function trimExcessItems() {
+      while (container.children.length > currentLimit) {
+        container.removeChild(container.lastElementChild);
+      }
+      updateCountBadge();
+    }
+
+    async function loadInitialData(limit) {
+      try {
+        const res = await fetch(`/api/numbers?limit=${encodeURIComponent(limit)}`);
+        const rows = await res.json();
+
+        container.innerHTML = "";
+        // Rows arrive from backend already sorted in DESCENDING order (newest first)
+        const fragment = document.createDocumentFragment();
+        rows.forEach((row) => {
+          fragment.appendChild(createMultiplierElement(row, false));
+        });
+        container.appendChild(fragment);
+        updateCountBadge();
+      } catch (err) {
+        console.error("Failed to load initial data:", err);
+      }
+    }
+
+    function connectLiveStream() {
+      const evtSource = new EventSource("/api/stream");
+
+      evtSource.onopen = () => {
+        liveDot.classList.add("connected");
+        statusText.textContent = "Live";
+      };
+
+      evtSource.onmessage = (event) => {
+        const newRows = JSON.parse(event.data);
+        // newRows arrive in ASC order; prepending each puts the newest item at index 0 (descending)
+        newRows.forEach((row) => {
+          const el = createMultiplierElement(row, true);
+          container.insertBefore(el, container.firstChild);
+        });
+        trimExcessItems();
+      };
+
+      evtSource.onerror = () => {
+        liveDot.classList.remove("connected");
+        statusText.textContent = "Reconnecting...";
+      };
+    }
+
+    function applyFilter() {
+      const val = parseInt(limitInput.value, 10);
+      if (!isNaN(val) && val >= 1) {
+        currentLimit = val;
+        // Sync dropdown if value matches a preset
+        const matchingOption = Array.from(presetSelect.options).find(opt => Number(opt.value) === val);
+        if (matchingOption) presetSelect.value = String(val);
+        loadInitialData(currentLimit);
+      }
+    }
+
+    presetSelect.addEventListener("change", () => {
+      limitInput.value = presetSelect.value;
+      applyFilter();
+    });
+
+    applyFilterBtn.addEventListener("click", applyFilter);
+
+    limitInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") applyFilter();
+    });
+
+    // Boot
+    loadInitialData(currentLimit);
+    connectLiveStream();
+  </script>
+</body>
+</

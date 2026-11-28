@@ -1,0 +1,186 @@
+// ==UserScript==
+// @name         Payout DOM to MySQL Exporter (IndexedDB Sync)
+// @namespace    http://127.0.0.1/
+// @version      2.3
+// @description  Tracks and recovers rounds using IndexedDB to survive refreshes without cookies
+// @match        *://*/*
+// @grant        GM_xmlhttpRequest
+// @connect      127.0.0.1
+// @connect      localhost
+// ==/UserScript==
+
+(function() {
+    'use strict';
+
+    const MAX_CONSECUTIVE = 4;
+
+    // In-memory state variables (IndexedDB se load hone ke baad update honge)
+    let lastSavedSequence = [];
+    let lastSavedValue = "";
+    let repeatCount = 0;
+    let isDbReady = false;
+
+    // --- IndexedDB Setup ---
+    const DB_NAME = "PayoutExporterDB";
+    const STORE_NAME = "payoutStore";
+    let db = null;
+
+    function initDB() {
+        return new Promise((resolve, reject) => {
+            const request = indexedDB.open(DB_NAME, 1);
+
+            request.onerror = (event) => {
+                console.error("[PayoutExporter] IndexedDB error:", event.target.error);
+                reject(event.target.error);
+            };
+
+            request.onsuccess = (event) => {
+                db = event.target.result;
+                resolve(db);
+            };
+
+            request.onupgradeneeded = (event) => {
+                const database = event.target.result;
+                if (!database.objectStoreNames.contains(STORE_NAME)) {
+                    database.createObjectStore(STORE_NAME);
+                }
+            };
+        });
+    }
+
+    function saveToDB(key, value) {
+        if (!db) return;
+        const transaction = db.transaction([STORE_NAME], "readwrite");
+        const store = transaction.objectStore(STORE_NAME);
+        store.put(value, key);
+    }
+
+    function loadFromDB() {
+        return new Promise((resolve) => {
+            if (!db) return resolve();
+            const transaction = db.transaction([STORE_NAME], "readonly");
+            const store = transaction.objectStore(STORE_NAME);
+
+            const getSeq = store.get("payout_sequence");
+            const getVal = store.get("payout_lastSavedValue");
+            const getCount = store.get("payout_repeatCount");
+
+            transaction.oncomplete = () => {
+                lastSavedSequence = getSeq.result || [];
+                lastSavedValue = getVal.result || "";
+                repeatCount = getCount.result !== undefined ? getCount.result : 0;
+                isDbReady = true;
+                console.log("[PayoutExporter] IndexedDB loaded successfully.");
+                resolve();
+            };
+        });
+    }
+
+    function getAllPayouts(root = document) {
+        let list = Array.from(root.querySelectorAll('.payout.ng-star-inserted'));
+        if (list.length > 0) return list;
+
+        const all = root.querySelectorAll('*');
+        for (let node of all) {
+            if (node.shadowRoot) {
+                list = getAllPayouts(node.shadowRoot);
+                if (list.length > 0) return list;
+            }
+        }
+        return [];
+    }
+
+    function sendToPowerShell(rawText) {
+        GM_xmlhttpRequest({
+            method: "POST",
+            url: "http://localhost:8765/",
+            data: rawText,
+            headers: { "Content-Type": "text/plain" },
+            onload: function(res) {
+                if (res.status === 200) {
+                    console.log(`[PayoutExporter] Saved (${repeatCount}/${MAX_CONSECUTIVE}):`, rawText);
+                }
+            },
+            onerror: function(err) {
+                console.error("[PayoutExporter] Failed to reach 127.0.0.1:", err);
+            }
+        });
+    }
+
+    function processValue(val) {
+        if (val === lastSavedValue) {
+            repeatCount++;
+        } else {
+            lastSavedValue = val;
+            repeatCount = 1;
+        }
+
+        if (repeatCount <= MAX_CONSECUTIVE) {
+            sendToPowerShell(val);
+        } else {
+            console.log(`[PayoutExporter] Skipped (exceeded max ${MAX_CONSECUTIVE} repeats):`, val);
+        }
+    }
+
+    // Database initialize karne ke baad hi loop chalu karenge
+    initDB().then(() => {
+        return loadFromDB();
+    }).then(() => {
+        setInterval(() => {
+            if (!isDbReady) return;
+
+            const elements = getAllPayouts();
+            if (elements.length < 5) return;
+
+            const currentTop5 = elements.slice(0, 5).map(el => (el.innerText || el.textContent || "").trim());
+            if (currentTop5.some(v => !v)) return;
+
+            // Agar IndexedDB me pehle se kuch saved nahi hai (First run)
+            if (lastSavedSequence.length === 0) {
+                lastSavedSequence = currentTop5;
+                lastSavedValue = currentTop5[0];
+                repeatCount = 1;
+
+                saveToDB("payout_sequence", lastSavedSequence);
+                saveToDB("payout_lastSavedValue", lastSavedValue);
+                saveToDB("payout_repeatCount", repeatCount);
+
+                processValue(currentTop5[0]);
+                return;
+            }
+
+            // Agar sequence me koi badlaav nahi aaya hai
+            if (JSON.stringify(currentTop5) === JSON.stringify(lastSavedSequence)) {
+                return;
+            }
+
+            // Missed rounds recovery logic
+            let newItemsToSend = [];
+            let foundIdx = currentTop5.indexOf(lastSavedSequence[0]);
+
+            if (foundIdx > 0) {
+                for (let i = foundIdx - 1; i >= 0; i--) {
+                    newItemsToSend.push(currentTop5[i]);
+                }
+            } else if (foundIdx === -1) {
+                newItemsToSend.push(currentTop5[0]);
+            }
+
+            // Agar beech me koi round chhoot gaya tha, toh unhe line se bhej do
+            if (newItemsToSend.length > 0) {
+                for (let val of newItemsToSend) {
+                    processValue(val);
+                }
+            }
+
+            // State update karke IndexedDB me save kar do
+            lastSavedSequence = currentTop5;
+            saveToDB("payout_sequence", lastSavedSequence);
+            saveToDB("payout_lastSavedValue", lastSavedValue);
+            saveToDB("payout_repeatCount", repeatCount);
+
+        }, 300);
+    }).catch(err => {
+        console.error("[PayoutExporter] Initialization failed:", err);
+    });
+})();
